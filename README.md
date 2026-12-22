@@ -40,8 +40,11 @@ builds anything listed that is missing or outdated in the published repo.
   version without downloading the payload keeps the check cheap.
 - AUR dependencies must be listed too. Build containers have this repo in
   their pacman.conf, so already-published packages resolve as dependencies.
-  Adding a dependent and its AUR dep in one push makes the dependent's first
-  build fail; it self-heals on the next run, once the dep is published.
+  A package whose dependency is rebuilt in the same run waits for the job
+  that builds it, and those jobs come first so they get runners first. It
+  waits inside its own job rather than in a later wave of jobs, because a
+  dependency chain can be many packages deep, and each wave would be another
+  copy of the build job.
 
 ## Rebuild on demand
 

@@ -19,7 +19,8 @@ on:
 
 permissions:
   contents: write
-  actions: read  # build jobs poll sibling jobs they depend on
+  # build jobs poll the sibling jobs they depend on
+  actions: read
 
 jobs:
   check:
@@ -169,10 +170,8 @@ jobs:
             done
           done 3< packages.txt
 
-          # matrix jobs all start at once, so one whose dependency is built in this run too
-          # would install the stale published copy, or fail if none exists. Record which
-          # sibling jobs (by job name) build its dependencies, for the build job to wait on,
-          # and order providers first so they take runners before their waiters do.
+          # .after names the sibling jobs that build an entry's dependencies. The build
+          # job waits for them, and they come first in the matrix (README, "Add a package").
           entries=$(printf '%s' "$entries" | jq -c '
             # Orders the items so that each follows the items whose keys its deps name.
             # rest holds the items that a dependency cycle blocks, in or behind it.
@@ -189,7 +188,6 @@ jobs:
             | toposort(.job; .after)
             | .sorted + (.rest | map(.unordered = .after | .after = []))
             | map(del(.host, .provides, .deps))')
-          # a dependency cycle cannot be ordered; those jobs build at once, as before
           printf '%s' "$entries" | jq -r '.[] | select(.unordered) | "::warning::\(.job) is in or behind a dependency cycle (after \(.unordered | join(", "))); not waiting"'
           printf '%s' "$entries" | jq -r '.[] | select(.after != []) | "\(.job) waits for: \(.after | join(", "))"'
           entries=$(printf '%s' "$entries" | jq -c 'map(del(.unordered))')
@@ -251,7 +249,6 @@ jobs:
           AFTER: ${{ toJSON(matrix.after) }}
         run: |
           set -euo pipefail
-          # sibling jobs of this run that build our dependencies (computed by check);
           # filter=latest so a rerun sees the attempt that last ran each job
           while :; do
             deps=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
@@ -267,9 +264,9 @@ jobs:
             echo "waiting for: $pending"
             sleep 30
           done
-          # a failed provider leaves its last published version, which may still do
+          # a failed dependency job leaves its last published version, which this build may still use
           jq -r '.failed[] | "::warning::dependency job \(.name) ended \(.conclusion); building against the published version"' <<<"$deps"
-          # dependencies published after Setup synced the db
+          # Setup synced the db before these dependencies were published
           pacman -Syu --noconfirm
       - name: Build
         run: |
