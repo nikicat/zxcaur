@@ -19,6 +19,7 @@ on:
 
 permissions:
   contents: write
+  actions: read  # build jobs poll sibling jobs they depend on
 
 jobs:
   check:
@@ -116,13 +117,22 @@ jobs:
             return 1
           }
 
+          srcinfo_provides() { # .SRCINFO on stdin -> JSON array of every pkgname and provides, versions stripped
+            sed -n -e 's/^pkgname = //p' -e 's/^\tprovides\(_[a-z0-9_]*\)\{0,1\} = //p' | sed 's/[<>=].*//' | jq -R . | jq -sc 'unique'
+          }
+
+          srcinfo_deps() { # .SRCINFO on stdin -> JSON array of every (make/check)depends, versions stripped
+            sed -n 's/^\t\(make\|check\)\{0,1\}depends\(_[a-z0-9_]*\)\{0,1\} = //p' | sed 's/[<>=].*//' | jq -R . | jq -sc 'unique'
+          }
+
           add_entry() { # $1=target -> appends the build-matrix entry of the parsed line for $1 to entries
             local runner image mkargs=""
             if [ "$1" = aarch64 ]; then runner=ubuntu-24.04-arm; image=menci/archlinuxarm:base-devel@sha256:bad7da18bd6d4766450075dc59157b6d7e24f50c00a8d2377b88d7d540f2b47d
             else runner=ubuntu-latest; image=archlinux:base-devel@sha256:68bfc3b0d277b08a99101dc9b94aaa03e5ae70cf1b4fb965c03b2b87b915760d; fi
             if [ -n "$arch_override" ]; then mkargs="--ignorearch"; fi
             entries=$(printf '%s' "$entries" | jq -c --arg p "$pkg" --arg a "$1" --arg r "$runner" --arg i "$image" --arg m "$mkargs" --arg e "$pkgenv" --arg u "$pkgbuild_url" \
-              '. + [{pkg: $p, arch: $a, runner: $r, image: $i, mkargs: $m, env: $e, pkgbuild_url: $u}]')
+              --argjson pv "$(srcinfo_provides <<<"$srcinfo")" --argjson dp "$(srcinfo_deps <<<"$srcinfo")" \
+              '. + [{pkg: $p, arch: $a, runner: $r, image: $i, mkargs: $m, env: $e, pkgbuild_url: $u, provides: $pv, deps: $dp}]')
           }
 
           entries='[]'
@@ -149,6 +159,29 @@ jobs:
               fi
             done
           done 3< packages.txt
+
+          # matrix jobs all start at once, so one whose dependency is built in this run too
+          # would install the stale published copy, or fail if none exists. Record which
+          # sibling jobs (by job name) build its dependencies, for the build job to wait on,
+          # and order providers first so they take runners before their waiters do.
+          # An "any" entry builds on x86_64, and is published to both arches' dbs.
+          entries=$(printf '%s' "$entries" | jq -c '
+            def job: "\(.pkg) (\(.arch))";
+            def serves($c): .arch == $c.arch or .arch == "any" or ($c.arch == "any" and .arch == "x86_64");
+            . as $all
+            | map(. as $e | .after = ([$all[] | select(job != ($e | job)) | select(serves($e))
+                | select(any(.provides[]; . as $p | any($e.deps[]; . == $p))) | job] | unique))
+            | {done: [], rest: .}
+            | until(.rest == [];
+                . as $s | ($s.done | map(job)) as $built
+                | ($s.rest | map(select(all(.after[]; . as $a | any($built[]; . == $a))))) as $ready
+                | if $ready == [] then {done: ($s.done + ($s.rest | map(.cycle = .after | .after = []))), rest: []}
+                  else {done: ($s.done + $ready), rest: ($s.rest - $ready)} end)
+            | .done | map(del(.provides, .deps))')
+          # a dependency cycle cannot be ordered; those jobs build at once, as before
+          printf '%s' "$entries" | jq -r '.[] | select(.cycle) | "::warning::\(.pkg) (\(.arch)) is in a dependency cycle with \(.cycle | join(", ")); not waiting"'
+          printf '%s' "$entries" | jq -r '.[] | select(.after != []) | "\(.pkg) (\(.arch)) waits for: \(.after | join(", "))"'
+          entries=$(printf '%s' "$entries" | jq -c 'map(del(.cycle))')
 
           echo "matrix=$(printf '%s' "$entries" | jq -c '{include: .}')" >> "$GITHUB_OUTPUT"
           echo "count=$(printf '%s' "$entries" | jq length)" >> "$GITHUB_OUTPUT"
@@ -184,7 +217,7 @@ jobs:
           # ALARM's makepkg.conf still defaults PKGEXT to .pkg.tar.xz; force zst so
           # package filenames are uniform across arches
           echo "PKGEXT='.pkg.tar.zst'" >> /etc/makepkg.conf
-          pacman -Syu --noconfirm git github-cli
+          pacman -Syu --noconfirm git github-cli jq
           useradd -m builder
           echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -200,6 +233,33 @@ jobs:
           restore-keys: |
             srcdest-${{ github.run_id }}
             srcdest-
+      - name: Wait for dependencies
+        if: matrix.after[0] != null
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AFTER: ${{ toJSON(matrix.after) }}
+        run: |
+          set -euo pipefail
+          # sibling jobs of this run that build our dependencies (computed by check);
+          # filter=latest so a rerun sees the attempt that last ran each job
+          while :; do
+            jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
+              --paginate --jq '.jobs[] | [.name, .status, (.conclusion // "")] | @tsv')
+            pending=""
+            while IFS= read -r want; do
+              status="" conclusion=""
+              IFS=$'\t' read -r _ status conclusion < <(awk -F'\t' -v n="$want" '$1 == n' <<<"$jobs") || true
+              if [ -z "${status:-}" ]; then echo "::error::dependency job '$want' not found in this run"; exit 1; fi
+              if [ "$status" != completed ]; then pending="$pending '$want'"; continue; fi
+              # a failed provider leaves its last published version, which may still do
+              [ "$conclusion" = success ] || echo "::warning::dependency job '$want' ended $conclusion; building against the published version"
+            done < <(jq -r '.[]' <<<"$AFTER")
+            [ -n "$pending" ] || break
+            echo "waiting for$pending"
+            sleep 30
+          done
+          # dependencies published after Setup synced the db
+          pacman -Syu --noconfirm
       - name: Build
         run: |
           set -euo pipefail
