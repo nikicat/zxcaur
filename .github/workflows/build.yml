@@ -173,8 +173,8 @@ jobs:
           # .after names the sibling jobs that build an entry's dependencies. The build
           # job waits for them, and they come first in the matrix (README, "Add a package").
           entries=$(printf '%s' "$entries" | jq -c '
-            # Orders the items so that each follows the items whose keys its deps name.
-            # rest holds the items that a dependency cycle blocks, in or behind it.
+            # Returns {sorted, rest}. In sorted, each item comes after the items that its deps
+            # name. rest holds the items that a cycle blocks, either inside it or behind it.
             def toposort(key; deps):
               {sorted: [], rest: ., stuck: false}
               | until(.rest == [] or .stuck;
@@ -186,9 +186,10 @@ jobs:
             | map(. as $e | .after = ([$all[] | select(.job != $e.job) | select(any(.dbs[]; . == $e.host))
                 | select(any(.provides[]; IN($e.deps[]))) | .job] | unique))
             | toposort(.job; .after)
-            | .sorted + (.rest | map(.unordered = .after | .after = []))
+            | [.rest[].job] as $blocked
+            | .sorted + (.rest | map(.unordered = [.after[] | select(IN($blocked[]))] | .after -= .unordered))
             | map(del(.host, .provides, .deps))')
-          printf '%s' "$entries" | jq -r '.[] | select(.unordered) | "::warning::\(.job) is in or behind a dependency cycle (after \(.unordered | join(", "))); not waiting"'
+          printf '%s' "$entries" | jq -r '.[] | select(.unordered) | "::warning::\(.job) is in or behind a dependency cycle; not waiting for: \(.unordered | join(", "))"'
           printf '%s' "$entries" | jq -r '.[] | select(.after != []) | "\(.job) waits for: \(.after | join(", "))"'
           entries=$(printf '%s' "$entries" | jq -c 'map(del(.unordered))')
 
