@@ -121,8 +121,12 @@ jobs:
             return 1
           }
 
+          json_lines() { # lines on stdin -> JSON array of them
+            jq -Rsc 'split("\n") | map(select(. != ""))'
+          }
+
           bare_names() { # package names, one per line, on stdin -> JSON array of them, versions stripped
-            sed 's/[<>=].*//' | jq -R . | jq -sc 'unique'
+            sed 's/[<>=].*//' | json_lines | jq -c 'unique'
           }
 
           srcinfo_provides() { # .SRCINFO on stdin -> JSON array of every pkgname and provides
@@ -139,7 +143,7 @@ jobs:
             else runner=ubuntu-latest; image=archlinux:base-devel@sha256:68bfc3b0d277b08a99101dc9b94aaa03e5ae70cf1b4fb965c03b2b87b915760d; fi
             if [ -n "$arch_override" ]; then mkargs="--ignorearch"; fi
             entries=$(printf '%s' "$entries" | jq -c --arg p "$pkg" --arg a "$1" --arg r "$runner" --arg i "$image" --arg m "$mkargs" --arg e "$pkgenv" --arg u "$pkgbuild_url" \
-              --arg j "$pkg ($1)" --arg h "$host" --argjson db "$(publish_dbs "$1" | jq -R . | jq -sc .)" \
+              --arg j "$pkg ($1)" --arg h "$host" --argjson db "$(publish_dbs "$1" | json_lines)" \
               --argjson pv "$(srcinfo_provides <<<"$srcinfo")" --argjson dp "$(srcinfo_deps <<<"$srcinfo")" \
               '. + [{job: $j, pkg: $p, arch: $a, runner: $r, image: $i, mkargs: $m, env: $e, pkgbuild_url: $u,
                      host: $h, dbs: $db, provides: $pv, deps: $dp}]')
