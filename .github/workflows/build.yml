@@ -103,11 +103,14 @@ jobs:
             printf '%s\n' "${targets# }"
           }
 
+          publish_dbs() { # $1=target -> the arches whose repo db it is published to, one per line
+            if [ "$1" = any ]; then printf '%s\n' x86_64 aarch64; else printf '%s\n' "$1"; fi
+          }
+
           outdated() { # $1=target $2=[epoch:]pkgver-pkgrel; .SRCINFO on stdin -> true if a split for $1 is unpublished or older
-            local srcinfo dbs d n have
+            local srcinfo d n have
             srcinfo=$(cat)
-            if [ "$1" = any ]; then dbs="x86_64 aarch64"; else dbs=$1; fi
-            for d in $dbs; do
+            for d in $(publish_dbs "$1"); do
               # per-split arch overrides mean not every split exists on every arch
               for n in $(srcinfo_names "$d" <<<"$srcinfo"); do
                 have=$(db_ver "$d" "$n")
@@ -126,13 +129,15 @@ jobs:
           }
 
           add_entry() { # $1=target -> appends the build-matrix entry of the parsed line for $1 to entries
-            local runner image mkargs=""
-            if [ "$1" = aarch64 ]; then runner=ubuntu-24.04-arm; image=menci/archlinuxarm:base-devel@sha256:bad7da18bd6d4766450075dc59157b6d7e24f50c00a8d2377b88d7d540f2b47d
+            local runner image host=x86_64 mkargs=""
+            if [ "$1" = aarch64 ]; then runner=ubuntu-24.04-arm; host=aarch64; image=menci/archlinuxarm:base-devel@sha256:bad7da18bd6d4766450075dc59157b6d7e24f50c00a8d2377b88d7d540f2b47d
             else runner=ubuntu-latest; image=archlinux:base-devel@sha256:68bfc3b0d277b08a99101dc9b94aaa03e5ae70cf1b4fb965c03b2b87b915760d; fi
             if [ -n "$arch_override" ]; then mkargs="--ignorearch"; fi
             entries=$(printf '%s' "$entries" | jq -c --arg p "$pkg" --arg a "$1" --arg r "$runner" --arg i "$image" --arg m "$mkargs" --arg e "$pkgenv" --arg u "$pkgbuild_url" \
+              --arg j "$pkg ($1)" --arg h "$host" --argjson db "$(publish_dbs "$1" | jq -R . | jq -sc .)" \
               --argjson pv "$(srcinfo_provides <<<"$srcinfo")" --argjson dp "$(srcinfo_deps <<<"$srcinfo")" \
-              '. + [{pkg: $p, arch: $a, runner: $r, image: $i, mkargs: $m, env: $e, pkgbuild_url: $u, provides: $pv, deps: $dp}]')
+              '. + [{job: $j, pkg: $p, arch: $a, runner: $r, image: $i, mkargs: $m, env: $e, pkgbuild_url: $u,
+                     host: $h, dbs: $db, provides: $pv, deps: $dp}]')
           }
 
           entries='[]'
@@ -164,23 +169,20 @@ jobs:
           # would install the stale published copy, or fail if none exists. Record which
           # sibling jobs (by job name) build its dependencies, for the build job to wait on,
           # and order providers first so they take runners before their waiters do.
-          # An "any" entry builds on x86_64, and is published to both arches' dbs.
           entries=$(printf '%s' "$entries" | jq -c '
-            def job: "\(.pkg) (\(.arch))";
-            def serves($c): .arch == $c.arch or .arch == "any" or ($c.arch == "any" and .arch == "x86_64");
             . as $all
-            | map(. as $e | .after = ([$all[] | select(job != ($e | job)) | select(serves($e))
-                | select(any(.provides[]; . as $p | any($e.deps[]; . == $p))) | job] | unique))
+            | map(. as $e | .after = ([$all[] | select(.job != $e.job) | select(any(.dbs[]; . == $e.host))
+                | select(any(.provides[]; . as $p | any($e.deps[]; . == $p))) | .job] | unique))
             | {done: [], rest: .}
             | until(.rest == [];
-                . as $s | ($s.done | map(job)) as $built
+                . as $s | ($s.done | map(.job)) as $built
                 | ($s.rest | map(select(all(.after[]; . as $a | any($built[]; . == $a))))) as $ready
                 | if $ready == [] then {done: ($s.done + ($s.rest | map(.cycle = .after | .after = []))), rest: []}
                   else {done: ($s.done + $ready), rest: ($s.rest - $ready)} end)
-            | .done | map(del(.provides, .deps))')
+            | .done | map(del(.host, .provides, .deps))')
           # a dependency cycle cannot be ordered; those jobs build at once, as before
-          printf '%s' "$entries" | jq -r '.[] | select(.cycle) | "::warning::\(.pkg) (\(.arch)) is in a dependency cycle with \(.cycle | join(", ")); not waiting"'
-          printf '%s' "$entries" | jq -r '.[] | select(.after != []) | "\(.pkg) (\(.arch)) waits for: \(.after | join(", "))"'
+          printf '%s' "$entries" | jq -r '.[] | select(.cycle) | "::warning::\(.job) is in a dependency cycle with \(.cycle | join(", ")); not waiting"'
+          printf '%s' "$entries" | jq -r '.[] | select(.after != []) | "\(.job) waits for: \(.after | join(", "))"'
           entries=$(printf '%s' "$entries" | jq -c 'map(del(.cycle))')
 
           echo "matrix=$(printf '%s' "$entries" | jq -c '{include: .}')" >> "$GITHUB_OUTPUT"
@@ -192,7 +194,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.check.outputs.matrix) }}
-    name: ${{ matrix.pkg }} (${{ matrix.arch }})
+    name: ${{ matrix.job }}
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.image }}
     timeout-minutes: 330  # runner hard limit is 360; fail visibly before it
@@ -299,12 +301,7 @@ jobs:
 
           REPO=$GITHUB_REPOSITORY; . .github/repo-lib.sh
 
-          case "${{ matrix.arch }}" in
-            any) arches="x86_64 aarch64" ;;
-            *) arches="${{ matrix.arch }}" ;;
-          esac
-
-          for arch in $arches; do
+          for arch in ${{ join(matrix.dbs, ' ') }}; do
             tag=repo-$arch
             lock_db "$arch" "$GITHUB_SHA"
             trap "unlock_db $arch" EXIT
