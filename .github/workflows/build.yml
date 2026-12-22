@@ -250,9 +250,17 @@ jobs:
           # every job of a run shares one GITHUB_TOKEN budget of 1,000 API requests an hour,
           # and each poll costs a request per 100 jobs of the run
           POLL_SECONDS: 300
+          # the wait counts against timeout-minutes; past this the job builds against
+          # the published versions, and leaves the rest of its time to the build
+          WAIT_MINUTES: 150
         run: |
           set -euo pipefail
+          deadline=$((SECONDS + WAIT_MINUTES * 60)) deps='{"failed": []}' pending=""
           while :; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::warning::stopped waiting after $WAIT_MINUTES min${pending:+ for: $pending}; building against the published versions"
+              break
+            fi
             # filter=latest so a rerun sees the attempt that last ran each job
             if ! jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
                 --paginate --jq '.jobs[] | {name, status, conclusion}'); then
