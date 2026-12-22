@@ -250,21 +250,21 @@ jobs:
           # sibling jobs of this run that build our dependencies (computed by check);
           # filter=latest so a rerun sees the attempt that last ran each job
           while :; do
-            jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
-              --paginate --jq '.jobs[] | [.name, .status, (.conclusion // "")] | @tsv')
-            pending=""
-            while IFS= read -r want; do
-              status="" conclusion=""
-              IFS=$'\t' read -r _ status conclusion < <(awk -F'\t' -v n="$want" '$1 == n' <<<"$jobs") || true
-              if [ -z "${status:-}" ]; then echo "::error::dependency job '$want' not found in this run"; exit 1; fi
-              if [ "$status" != completed ]; then pending="$pending '$want'"; continue; fi
-              # a failed provider leaves its last published version, which may still do
-              [ "$conclusion" = success ] || echo "::warning::dependency job '$want' ended $conclusion; building against the published version"
-            done < <(jq -r '.[]' <<<"$AFTER")
+            deps=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
+              --paginate --jq '.jobs[] | {name, status, conclusion}' | jq -sc --argjson after "$AFTER" '
+                map(select(.name | IN($after[]))) as $found
+                | {missing: ($after - [$found[].name]),
+                   pending: [$found[] | select(.status != "completed") | .name],
+                   failed: [$found[] | select(.status == "completed" and .conclusion != "success")]}')
+            missing=$(jq -r '.missing | join(", ")' <<<"$deps")
+            if [ -n "$missing" ]; then echo "::error::dependency jobs not found in this run: $missing"; exit 1; fi
+            pending=$(jq -r '.pending | join(", ")' <<<"$deps")
             [ -n "$pending" ] || break
-            echo "waiting for$pending"
+            echo "waiting for: $pending"
             sleep 30
           done
+          # a failed provider leaves its last published version, which may still do
+          jq -r '.failed[] | "::warning::dependency job \(.name) ended \(.conclusion); building against the published version"' <<<"$deps"
           # dependencies published after Setup synced the db
           pacman -Syu --noconfirm
       - name: Build
