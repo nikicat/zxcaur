@@ -19,6 +19,8 @@ on:
 
 permissions:
   contents: write
+  # build jobs poll the sibling jobs they depend on
+  actions: read
 
 jobs:
   check:
@@ -102,11 +104,14 @@ jobs:
             printf '%s\n' "${targets# }"
           }
 
+          publish_dbs() { # $1=target -> the arches whose repo db it is published to, one per line
+            if [ "$1" = any ]; then printf '%s\n' x86_64 aarch64; else printf '%s\n' "$1"; fi
+          }
+
           outdated() { # $1=target $2=[epoch:]pkgver-pkgrel; .SRCINFO on stdin -> true if a split for $1 is unpublished or older
-            local srcinfo dbs d n have
+            local srcinfo d n have
             srcinfo=$(cat)
-            if [ "$1" = any ]; then dbs="x86_64 aarch64"; else dbs=$1; fi
-            for d in $dbs; do
+            for d in $(publish_dbs "$1"); do
               # per-split arch overrides mean not every split exists on every arch
               for n in $(srcinfo_names "$d" <<<"$srcinfo"); do
                 have=$(db_ver "$d" "$n")
@@ -116,13 +121,32 @@ jobs:
             return 1
           }
 
+          json_lines() { # lines on stdin -> JSON array of them
+            jq -Rsc 'split("\n") | map(select(. != ""))'
+          }
+
+          bare_names() { # package names, one per line, on stdin -> JSON array of them, versions stripped
+            sed 's/[<>=].*//' | json_lines | jq -c 'unique'
+          }
+
+          srcinfo_provides() { # .SRCINFO on stdin -> JSON array of every pkgname and provides
+            sed -n -e 's/^pkgname = //p' -e 's/^\tprovides\(_[a-z0-9_]*\)\{0,1\} = //p' | bare_names
+          }
+
+          srcinfo_deps() { # .SRCINFO on stdin -> JSON array of every (make/check)depends
+            sed -n 's/^\t\(make\|check\)\{0,1\}depends\(_[a-z0-9_]*\)\{0,1\} = //p' | bare_names
+          }
+
           add_entry() { # $1=target -> appends the build-matrix entry of the parsed line for $1 to entries
-            local runner image mkargs=""
-            if [ "$1" = aarch64 ]; then runner=ubuntu-24.04-arm; image=menci/archlinuxarm:base-devel@sha256:bad7da18bd6d4766450075dc59157b6d7e24f50c00a8d2377b88d7d540f2b47d
+            local runner image host=x86_64 mkargs=""
+            if [ "$1" = aarch64 ]; then runner=ubuntu-24.04-arm; host=aarch64; image=menci/archlinuxarm:base-devel@sha256:bad7da18bd6d4766450075dc59157b6d7e24f50c00a8d2377b88d7d540f2b47d
             else runner=ubuntu-latest; image=archlinux:base-devel@sha256:68bfc3b0d277b08a99101dc9b94aaa03e5ae70cf1b4fb965c03b2b87b915760d; fi
             if [ -n "$arch_override" ]; then mkargs="--ignorearch"; fi
             entries=$(printf '%s' "$entries" | jq -c --arg p "$pkg" --arg a "$1" --arg r "$runner" --arg i "$image" --arg m "$mkargs" --arg e "$pkgenv" --arg u "$pkgbuild_url" \
-              '. + [{pkg: $p, arch: $a, runner: $r, image: $i, mkargs: $m, env: $e, pkgbuild_url: $u}]')
+              --arg j "$pkg ($1)" --arg h "$host" --argjson db "$(publish_dbs "$1" | json_lines)" \
+              --argjson pv "$(srcinfo_provides <<<"$srcinfo")" --argjson dp "$(srcinfo_deps <<<"$srcinfo")" \
+              '. + [{job: $j, pkg: $p, arch: $a, runner: $r, image: $i, mkargs: $m, env: $e, pkgbuild_url: $u,
+                     host: $h, dbs: $db, provides: $pv, deps: $dp}]')
           }
 
           entries='[]'
@@ -150,6 +174,29 @@ jobs:
             done
           done 3< packages.txt
 
+          # .after names the sibling jobs that build an entry's dependencies. The build
+          # job waits for them, and they come first in the matrix (README, "Add a package").
+          entries=$(printf '%s' "$entries" | jq -c '
+            # Returns {sorted, rest}. In sorted, each item comes after the items that its deps
+            # name. rest holds the items that a cycle blocks, either inside it or behind it.
+            def toposort(key; deps):
+              {sorted: [], rest: ., stuck: false}
+              | until(.rest == [] or .stuck;
+                  [.sorted[] | key] as $done
+                  | [.rest[] | select(all(deps[]; IN($done[])))] as $ready
+                  | if $ready == [] then .stuck = true else .sorted += $ready | .rest -= $ready end)
+              | {sorted, rest};
+            . as $all
+            | map(. as $e | .after = ([$all[] | select(.job != $e.job) | select(any(.dbs[]; . == $e.host))
+                | select(any(.provides[]; IN($e.deps[]))) | .job] | unique))
+            | toposort(.job; .after)
+            | [.rest[].job] as $blocked
+            | .sorted + (.rest | map(.unordered = [.after[] | select(IN($blocked[]))] | .after -= .unordered))
+            | map(del(.host, .provides, .deps))')
+          printf '%s' "$entries" | jq -r '.[] | select(.unordered) | "::warning::\(.job) is in or behind a dependency cycle; not waiting for: \(.unordered | join(", "))"'
+          printf '%s' "$entries" | jq -r '.[] | select(.after != []) | "\(.job) waits for: \(.after | join(", "))"'
+          entries=$(printf '%s' "$entries" | jq -c 'map(del(.unordered))')
+
           echo "matrix=$(printf '%s' "$entries" | jq -c '{include: .}')" >> "$GITHUB_OUTPUT"
           echo "count=$(printf '%s' "$entries" | jq length)" >> "$GITHUB_OUTPUT"
 
@@ -159,7 +206,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.check.outputs.matrix) }}
-    name: ${{ matrix.pkg }} (${{ matrix.arch }})
+    name: ${{ matrix.job }}
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.image }}
     timeout-minutes: 330  # runner hard limit is 360; fail visibly before it
@@ -184,7 +231,7 @@ jobs:
           # ALARM's makepkg.conf still defaults PKGEXT to .pkg.tar.xz; force zst so
           # package filenames are uniform across arches
           echo "PKGEXT='.pkg.tar.zst'" >> /etc/makepkg.conf
-          pacman -Syu --noconfirm git github-cli
+          pacman -Syu --noconfirm git github-cli jq
           useradd -m builder
           echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -200,6 +247,47 @@ jobs:
           restore-keys: |
             srcdest-${{ github.run_id }}
             srcdest-
+      - name: Wait for dependencies
+        if: matrix.after[0] != null
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AFTER: ${{ toJSON(matrix.after) }}
+          # every job of a run shares one GITHUB_TOKEN budget of 1,000 API requests an hour,
+          # and each poll costs a request per 100 jobs of the run
+          POLL_SECONDS: 300
+          # the wait counts against timeout-minutes; past this the job builds against
+          # the published versions, and leaves the rest of its time to the build
+          WAIT_MINUTES: 150
+        run: |
+          set -euo pipefail
+          deadline=$((SECONDS + WAIT_MINUTES * 60)) deps='{"failed": []}' pending=""
+          while :; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::warning::stopped waiting after $WAIT_MINUTES min${pending:+ for: $pending}; building against the published versions"
+              break
+            fi
+            # filter=latest so a rerun sees the attempt that last ran each job
+            if ! jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
+                --paginate --jq '.jobs[] | {name, status, conclusion}'); then
+              echo "::warning::could not list this run's jobs; retrying in $POLL_SECONDS s"
+              sleep "$POLL_SECONDS"; continue
+            fi
+            deps=$(jq -sc --argjson after "$AFTER" '
+                map(select(.name | IN($after[]))) as $found
+                | {missing: ($after - [$found[].name]),
+                   pending: [$found[] | select(.status != "completed") | .name],
+                   failed: [$found[] | select(.status == "completed" and .conclusion != "success")]}' <<<"$jobs")
+            missing=$(jq -r '.missing | join(", ")' <<<"$deps")
+            if [ -n "$missing" ]; then echo "::error::dependency jobs not found in this run: $missing"; exit 1; fi
+            pending=$(jq -r '.pending | join(", ")' <<<"$deps")
+            [ -n "$pending" ] || break
+            echo "waiting for: $pending"
+            sleep "$POLL_SECONDS"
+          done
+          # a failed dependency job leaves its last published version, which this build may still use
+          jq -r '.failed[] | "::warning::dependency job \(.name) ended \(.conclusion); building against the published version"' <<<"$deps"
+          # Setup synced the db before these dependencies were published
+          pacman -Syu --noconfirm
       - name: Build
         run: |
           set -euo pipefail
@@ -239,12 +327,7 @@ jobs:
 
           REPO=$GITHUB_REPOSITORY; . .github/repo-lib.sh
 
-          case "${{ matrix.arch }}" in
-            any) arches="x86_64 aarch64" ;;
-            *) arches="${{ matrix.arch }}" ;;
-          esac
-
-          for arch in $arches; do
+          for arch in ${{ join(matrix.dbs, ' ') }}; do
             tag=repo-$arch
             lock_db "$arch" "$GITHUB_SHA"
             trap "unlock_db $arch" EXIT
