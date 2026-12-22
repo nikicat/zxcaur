@@ -41,6 +41,9 @@ retoswap
 dotnet-source-build-reference-packages
 dotnet-system-io-ports-native@x86_64
 dotnet-build-deps-10.0
+dotnet-build-deps
+dotnet-source-build-reference-packages-10.0
+dotnet-system-io-ports-native-10.0@x86_64
 dotnet-humanizer-core-2
 dotnet-json-more-net-2
 dotnet-jsonpointer-net-5
