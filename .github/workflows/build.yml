@@ -247,22 +247,29 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           AFTER: ${{ toJSON(matrix.after) }}
+          # every job of a run shares one GITHUB_TOKEN budget of 1,000 API requests an hour,
+          # and each poll costs a request per 100 jobs of the run
+          POLL_SECONDS: 300
         run: |
           set -euo pipefail
-          # filter=latest so a rerun sees the attempt that last ran each job
           while :; do
-            deps=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
-              --paginate --jq '.jobs[] | {name, status, conclusion}' | jq -sc --argjson after "$AFTER" '
+            # filter=latest so a rerun sees the attempt that last ran each job
+            if ! jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
+                --paginate --jq '.jobs[] | {name, status, conclusion}'); then
+              echo "::warning::could not list this run's jobs; retrying in $POLL_SECONDS s"
+              sleep "$POLL_SECONDS"; continue
+            fi
+            deps=$(jq -sc --argjson after "$AFTER" '
                 map(select(.name | IN($after[]))) as $found
                 | {missing: ($after - [$found[].name]),
                    pending: [$found[] | select(.status != "completed") | .name],
-                   failed: [$found[] | select(.status == "completed" and .conclusion != "success")]}')
+                   failed: [$found[] | select(.status == "completed" and .conclusion != "success")]}' <<<"$jobs")
             missing=$(jq -r '.missing | join(", ")' <<<"$deps")
             if [ -n "$missing" ]; then echo "::error::dependency jobs not found in this run: $missing"; exit 1; fi
             pending=$(jq -r '.pending | join(", ")' <<<"$deps")
             [ -n "$pending" ] || break
             echo "waiting for: $pending"
-            sleep 30
+            sleep "$POLL_SECONDS"
           done
           # a failed dependency job leaves its last published version, which this build may still use
           jq -r '.failed[] | "::warning::dependency job \(.name) ended \(.conclusion); building against the published version"' <<<"$deps"
