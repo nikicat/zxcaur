@@ -120,12 +120,16 @@ jobs:
             return 1
           }
 
-          srcinfo_provides() { # .SRCINFO on stdin -> JSON array of every pkgname and provides, versions stripped
-            sed -n -e 's/^pkgname = //p' -e 's/^\tprovides\(_[a-z0-9_]*\)\{0,1\} = //p' | sed 's/[<>=].*//' | jq -R . | jq -sc 'unique'
+          bare_names() { # package names, one per line, on stdin -> JSON array of them, versions stripped
+            sed 's/[<>=].*//' | jq -R . | jq -sc 'unique'
           }
 
-          srcinfo_deps() { # .SRCINFO on stdin -> JSON array of every (make/check)depends, versions stripped
-            sed -n 's/^\t\(make\|check\)\{0,1\}depends\(_[a-z0-9_]*\)\{0,1\} = //p' | sed 's/[<>=].*//' | jq -R . | jq -sc 'unique'
+          srcinfo_provides() { # .SRCINFO on stdin -> JSON array of every pkgname and provides
+            sed -n -e 's/^pkgname = //p' -e 's/^\tprovides\(_[a-z0-9_]*\)\{0,1\} = //p' | bare_names
+          }
+
+          srcinfo_deps() { # .SRCINFO on stdin -> JSON array of every (make/check)depends
+            sed -n 's/^\t\(make\|check\)\{0,1\}depends\(_[a-z0-9_]*\)\{0,1\} = //p' | bare_names
           }
 
           add_entry() { # $1=target -> appends the build-matrix entry of the parsed line for $1 to entries
