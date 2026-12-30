@@ -12,6 +12,7 @@ firebase-tools@x86_64,aarch64
 brave-bin
 bisq
 python-pathvalidate
+python-jsonrpclib-pelix
 electron-cash@x86_64,aarch64
 bisq2
 icu74
